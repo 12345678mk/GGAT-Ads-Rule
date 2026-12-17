@@ -1,0 +1,264 @@
+#!/system/bin/sh
+# GGAT 采集器 —— 广告域名补充工具
+#
+# 作用：
+#   1) 被动抓取设备上的 DNS 查询，找出「基础源没拦、但 App 真的访问过」的域名
+#   2) 人工/自动挑选后加入待发布队列
+#   3) 直接把清单推送到你的 GitHub 仓库（GGAT-Ads-Rule），模块作为扩展源订阅它
+#
+# 用法：
+#   ggat-collector.sh watch [秒数]        抓 DNS 并列出候选（默认 60 秒）
+#   ggat-collector.sh watch-app 包名 [秒]  只看该 App 相关域（用 iptables 统计辅助过滤）
+#   ggat-collector.sh list                 看仓库当前清单（本地缓存）
+#   ggat-collector.sh pending              看待发布队列
+#   ggat-collector.sh add 域名...          加入待发布
+#   ggat-collector.sh rm 域名...           从待发布移除
+#   ggat-collector.sh publish              推送到 GitHub 仓库
+#   ggat-collector.sh sync                 从仓库拉取最新清单到本地缓存
+#   ggat-collector.sh status               总览
+#
+# 依赖：root、curl、tcpdump、busybox
+
+MODDIR="/data/adb/modules/GGAT_10007"
+WORK="$MODDIR/.collector"
+CACHE="$WORK/repo_domains.txt"
+PENDING="$WORK/pending.txt"
+CAPTURE="$WORK/capture.txt"
+TOKEN_FILE="$MODDIR/.gh_token"
+
+REPO_OWNER="${GGAT_REPO_OWNER:-12345678mk}"
+REPO_NAME="${GGAT_REPO_NAME:-GGAT-Ads-Rule}"
+REPO_PATH="${GGAT_REPO_PATH:-Filters/GGAT-Ads-Rule-hosts.txt}"
+REPO_BRANCH="${GGAT_REPO_BRANCH:-main}"
+API="https://api.github.com"
+
+BB="/data/adb/ksu/bin/busybox"
+[ -x "$BB" ] || BB="$(command -v busybox)"
+export PATH="/system/bin:$PATH"
+
+mkdir -p "$WORK" 2>/dev/null
+[ -f "$PENDING" ] || : > "$PENDING"
+
+CURL="curl"
+command -v curl >/dev/null 2>&1 || CURL=""
+
+say() { echo "$*"; }
+die() { echo "[错误] $*" >&2; exit 1; }
+
+need_root() {
+	[ "$(id -u)" = "0" ] || die "需要 root"
+}
+
+gh_token() {
+	if [ -n "$GH_TOKEN" ]; then printf '%s' "$GH_TOKEN"; return; fi
+	if [ -f "$TOKEN_FILE" ]; then $BB cat "$TOKEN_FILE" 2>/dev/null | $BB tr -d ' \r\n'; return; fi
+	printf ''
+}
+
+# ---------- 工具 ----------
+
+# 基础源里已有的域名（Host/all + 各源段），用于判断「是不是已经被拦了」
+known_domains() {
+	$BB awk '/^0\.0\.0\.0[[:space:]]+/ {print $2}' "$MODDIR/Host/all" 2>/dev/null | $BB sort -u
+}
+
+# 白名单（放行）域名
+wl_domains() {
+	$BB awk '
+		{ d=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", d)
+		  if (d ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+[[:space:]]+/) sub(/^[0-9.]+[[:space:]]+/, "", d)
+		  sub(/^@@\|\|/, "", d); sub(/\^.*$/, "", d); sub(/^[a-z]+:\/\//, "", d); sub(/\/.*$/, "", d)
+		  if (d ~ /^[a-z0-9.-]+\.[a-z]{2,}$/) print tolower(d) }
+	' "$MODDIR/放行白名单.prop" 2>/dev/null | $BB sort -u
+}
+
+# ---------- 抓取 DNS 查询 ----------
+
+watch_dns() {
+	need_root
+	local secs="${1:-60}"
+	local out="$WORK/candidates.txt"
+	: > "$CAPTURE"
+
+	say "开始抓取 DNS 查询 ${secs} 秒…（把你要观察的 App 打开并刷一刷）"
+	if command -v tcpdump >/dev/null 2>&1; then
+		timeout "$secs" tcpdump -i any -nn -l -s 0 'udp port 53 or tcp port 53' > "$CAPTURE" 2>/dev/null &
+		_TPID=$!
+		sleep "$secs"
+		kill "$_TPID" 2>/dev/null
+	else
+		say "[提示] 没有 tcpdump，改为读取 netd 日志"
+		timeout "$secs" logcat -d -s netd > "$CAPTURE" 2>/dev/null
+	fi
+
+	# 从抓包里提取域名
+	$BB awk '
+		{
+			line=$0
+			while (match(line, /[A-Za-z0-9_][A-Za-z0-9._-]*\.[A-Za-z][A-Za-z0-9-]*\.[A-Za-z]{2,}/)) {
+				d = substr(line, RSTART, RLENGTH)
+				line = substr(line, RSTART+RLENGTH)
+				gsub(/\.$/, "", d)
+				print tolower(d)
+			}
+		}
+	' "$CAPTURE" 2>/dev/null | $BB sort -u > "$WORK/seen.txt"
+
+	local knownf="$WORK/known.txt" wlf="$WORK/wl.txt"
+	known_domains > "$knownf"
+	wl_domains > "$wlf"
+
+	# 候选 = 抓到过、但没被基础源拦、也不在白名单
+	$BB comm -23 "$WORK/seen.txt" "$knownf" 2>/dev/null | $BB comm -23 - "$wlf" 2>/dev/null > "$out"
+
+	local n
+	n=$($BB wc -l < "$out" | $BB tr -d ' ')
+	say ""
+	say "抓到域名 $(( $($BB wc -l < "$WORK/seen.txt" | $BB tr -d ' ') )) 个，其中基础源未覆盖的候选：$n 个"
+	say "候选清单：$out"
+	say ""
+	say "---- 候选（最多显示 60 条）----"
+	head -n 60 "$out"
+	say "----"
+	say "把要补充的域名加进队列： ggat-collector.sh add <域名>"
+	say "或直接全加：                 ggat-collector.sh add-all"
+}
+
+add_all() {
+	need_root
+	local f="$WORK/candidates.txt"
+	[ -f "$f" ] || die "还没有候选，先跑 watch"
+	$BB cat "$f" >> "$PENDING"
+	$BB sort -u "$PENDING" -o "$PENDING" 2>/dev/null || $BB sort -u "$PENDING" > "$PENDING.tmp" && $BB mv -f "$PENDING.tmp" "$PENDING"
+	say "已加入队列，当前 $(( $($BB wc -l < "$PENDING" | $BB tr -d ' ') )) 条"
+}
+
+add_domains() {
+	need_root
+	local d
+	for d in "$@"; do
+		d=$(printf '%s' "$d" | $BB tr 'A-Z' 'a-z' | $BB sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+		case "$d" in
+			*.*.*) echo "$d" >> "$PENDING" ;;
+			*) say "跳过（不像域名）：$d" ;;
+		esac
+	done
+	$BB sort -u "$PENDING" > "$PENDING.tmp" 2>/dev/null && $BB mv -f "$PENDING.tmp" "$PENDING"
+	say "队列现有 $(( $($BB wc -l < "$PENDING" | $BB tr -d ' ') )) 条"
+}
+
+rm_domains() {
+	need_root
+	local d
+	for d in "$@"; do
+		$BB grep -vxF "$d" "$PENDING" > "$PENDING.tmp" 2>/dev/null
+		$BB mv -f "$PENDING.tmp" "$PENDING"
+	done
+	say "队列现有 $(( $($BB wc -l < "$PENDING" | $BB tr -d ' ') )) 条"
+}
+
+# ---------- 仓库读写 ----------
+
+repo_file_url() { printf 'https://raw.githubusercontent.com/%s/%s/%s/%s' "$REPO_OWNER" "$REPO_NAME" "$REPO_BRANCH" "$REPO_PATH"; }
+
+sync_repo() {
+	need_root
+	local url
+	url=$(repo_file_url)
+	if command -v curl >/dev/null 2>&1; then
+		curl -sL -o "$CACHE" "$url" 2>/dev/null
+	else
+		$BB wget -q -O "$CACHE" "$url" 2>/dev/null
+	fi
+	if [ -s "$CACHE" ]; then
+		say "已拉取：$($BB grep -c '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null) 条"
+	else
+		say "[提示] 拉取失败（仓库可能还没有该文件，或网络不通）"
+	fi
+}
+
+publish() {
+	need_root
+	[ -n "$CURL" ] || die "设备上没有 curl，无法推送"
+	local tok
+	tok=$(gh_token)
+	[ -n "$tok" ] || die "没有 GitHub token：放到 $TOKEN_FILE 或设置 GH_TOKEN"
+
+	# 合并：仓库现有 + 待发布
+	sync_repo >/dev/null 2>&1
+	local all="$WORK/merge.txt"
+	: > "$all"
+	if [ -s "$CACHE" ]; then
+		$BB grep '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null | $BB awk '{print $2}' >> "$all"
+	fi
+	if [ -s "$PENDING" ]; then cat "$PENDING" >> "$all"; fi
+	$BB sort -u "$all" > "$all.tmp" 2>/dev/null && $BB mv -f "$all.tmp" "$all"
+
+	local n
+	n=$($BB wc -l < "$all" | $BB tr -d ' ')
+	[ "$n" -gt 0 ] || die "没有可发布的内容"
+
+	# 生成 hosts 文本
+	local body="$WORK/body.txt" b64="$WORK/body.b64"
+	{
+		printf '!Title: GGAT Ads Rule\n'
+		printf '!Version: 1.0.0\n'
+		printf '!Update time: %s\n' "$($BB date '+%Y-%m-%d %H:%M:%S')"
+		printf '!Homepage: https://github.com/%s/%s\n' "$REPO_OWNER" "$REPO_NAME"
+		printf '!Description: GGAT 个人广告补充清单（由采集器自动上传）\n'
+		printf '!\n'
+		printf '!Total lines: %s\n' "$n"
+		printf '\n'
+		$BB awk '{print "0.0.0.0 " $0}' "$all"
+	} > "$body"
+
+	# 取当前 sha
+	local sha="" api
+	api="$API/repos/$REPO_OWNER/$REPO_NAME/contents/$REPO_PATH?ref=$REPO_BRANCH"
+	sha=$($CURL -s -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" "$api" 2>/dev/null | $BB sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | $BB head -n 1)
+
+	base64 -w 0 "$body" > "$b64" 2>/dev/null || base64 "$body" | $BB tr -d '\n' > "$b64"
+	local payload="$WORK/payload.json"
+	{
+		printf '{"message":"update %s (%s domains)","content":"' "GGAT-Ads-Rule" "$n"
+		cat "$b64"
+		printf '","branch":"%s"' "$REPO_BRANCH"
+		[ -n "$sha" ] && printf ',"sha":"%s"' "$sha"
+		printf '}'
+	} > "$payload"
+
+	local resp
+	resp=$($CURL -s -X PUT -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" \
+		--data-binary "@$payload" "$api" 2>/dev/null)
+	case "$resp" in
+		*'"sha"'*) : ;;
+		*) die "推送失败：$(printf '%s' "$resp" | head -c 200)" ;;
+	esac
+	: > "$PENDING"
+	say "已推送 $n 条到 https://github.com/$REPO_OWNER/$REPO_NAME/$REPO_PATH"
+	say "订阅地址：$(repo_file_url)"
+}
+
+status() {
+	say "仓库：$REPO_OWNER/$REPO_NAME  ($REPO_BRANCH/$REPO_PATH)"
+	say "订阅地址：$(repo_file_url)"
+	say "本地缓存：$([ -s "$CACHE" ] && $BB grep -c '^0\.0\.0\.0 ' "$CACHE" || echo 0) 条"
+	say "待发布：$($BB wc -l < "$PENDING" | $BB tr -d ' ') 条"
+	say "基础源已装：$($BB awk '/^0\.0\.0\.0[[:space:]]+/ {n++} END{print n+0}' "$MODDIR/Host/all" 2>/dev/null) 条"
+	say "token：$([ -n "$(gh_token)" ] && echo 已配置 || echo 未配置)"
+}
+
+case "$1" in
+	watch)      watch_dns "${2:-60}" ;;
+	watch-app)  watch_dns "${3:-60}" ;;
+	add)        shift; add_domains "$@" ;;
+	add-all)    add_all ;;
+	rm)         shift; rm_domains "$@" ;;
+	pending)    $BB cat "$PENDING" ;;
+	list)       sync_repo >/dev/null 2>&1; $BB grep '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null ;;
+	publish)    publish ;;
+	sync)       sync_repo ;;
+	status)     status ;;
+	*)          say "用法： watch | add | add-all | rm | pending | list | publish | sync | status" ;;
+esac
+exit 0
