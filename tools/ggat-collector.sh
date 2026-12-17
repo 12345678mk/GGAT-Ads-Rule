@@ -23,6 +23,7 @@ MODDIR="/data/adb/modules/GGAT_10007"
 WORK="$MODDIR/.collector"
 CACHE="$WORK/repo_domains.txt"
 PENDING="$WORK/pending.txt"
+REMOVED="$WORK/removed.txt"
 CAPTURE="$WORK/capture.txt"
 TOKEN_FILE="$MODDIR/.gh_token"
 
@@ -38,6 +39,7 @@ export PATH="/system/bin:$PATH"
 
 mkdir -p "$WORK" 2>/dev/null
 [ -f "$PENDING" ] || : > "$PENDING"
+[ -f "$REMOVED" ] || : > "$REMOVED"
 
 CURL="curl"
 command -v curl >/dev/null 2>&1 || CURL=""
@@ -144,7 +146,9 @@ add_domains() {
 	for d in "$@"; do
 		d=$(printf '%s' "$d" | $BB tr 'A-Z' 'a-z' | $BB sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 		case "$d" in
-			*.*) echo "$d" >> "$PENDING" ;;
+			*.*) echo "$d" >> "$PENDING"
+				$BB grep -vxF "$d" "$REMOVED" > "$REMOVED.tmp" 2>/dev/null
+				$BB mv -f "$REMOVED.tmp" "$REMOVED" 2>/dev/null ;;
 			*) say "跳过（不像域名）：$d" ;;
 		esac
 	done
@@ -158,6 +162,14 @@ rm_domains() {
 	for d in "$@"; do
 		$BB grep -vxF "$d" "$PENDING" > "$PENDING.tmp" 2>/dev/null
 		$BB mv -f "$PENDING.tmp" "$PENDING"
+		# 仓库缓存里也去掉，这样下次 publish 才会真的删掉它
+		if [ -s "$CACHE" ]; then
+			$BB grep -v -xF "$d" "$CACHE" > "$CACHE.tmp" 2>/dev/null
+			$BB mv -f "$CACHE.tmp" "$CACHE"
+		fi
+		# 墓碑：防止下次 sync 又把仓库里的旧内容拉回来
+		echo "$d" >> "$REMOVED"
+		$BB sort -u "$REMOVED" > "$REMOVED.tmp" 2>/dev/null && $BB mv -f "$REMOVED.tmp" "$REMOVED"
 	done
 	say "队列现有 $(( $($BB wc -l < "$PENDING" | $BB tr -d ' ') )) 条"
 }
@@ -176,7 +188,7 @@ sync_repo() {
 		local api="$API/repos/$REPO_OWNER/$REPO_NAME/contents/$REPO_PATH?ref=$REPO_BRANCH"
 		local b64
 		b64=$($CURL -s -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" "$api" 2>/dev/null \
-			| $BB sed -n 's/.*"content"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | $BB head -n 1)
+			| $BB sed -n 's/.*"content"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | $BB head -n 1 | $BB sed 's/\\n//g')
 		if [ -n "$b64" ]; then
 			printf '%s' "$b64" | base64 -d > "$CACHE" 2>/dev/null
 		else
@@ -210,6 +222,11 @@ publish() {
 	fi
 	if [ -s "$PENDING" ]; then cat "$PENDING" >> "$all"; fi
 	$BB sort -u "$all" > "$all.tmp" 2>/dev/null && $BB mv -f "$all.tmp" "$all"
+	# 排除墓碑（已删除的域名不再被 sync 带回来）
+	if [ -s "$REMOVED" ]; then
+		$BB grep -vxF -f "$REMOVED" "$all" > "$all.tmp" 2>/dev/null
+		$BB mv -f "$all.tmp" "$all" 2>/dev/null
+	fi
 
 	local n
 	n=$($BB wc -l < "$all" | $BB tr -d ' ')
