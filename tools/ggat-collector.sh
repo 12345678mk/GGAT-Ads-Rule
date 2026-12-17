@@ -144,7 +144,7 @@ add_domains() {
 	for d in "$@"; do
 		d=$(printf '%s' "$d" | $BB tr 'A-Z' 'a-z' | $BB sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 		case "$d" in
-			*.*.*) echo "$d" >> "$PENDING" ;;
+			*.*) echo "$d" >> "$PENDING" ;;
 			*) say "跳过（不像域名）：$d" ;;
 		esac
 	done
@@ -168,9 +168,21 @@ repo_file_url() { printf 'https://raw.githubusercontent.com/%s/%s/%s/%s' "$REPO_
 
 sync_repo() {
 	need_root
-	local url
+	local url tok
 	url=$(repo_file_url)
-	if command -v curl >/dev/null 2>&1; then
+	tok=$(gh_token)
+	# 优先走 GitHub API（raw 有 CDN 缓存，API 永远是最新的）
+	if [ -n "$CURL" ] && [ -n "$tok" ]; then
+		local api="$API/repos/$REPO_OWNER/$REPO_NAME/contents/$REPO_PATH?ref=$REPO_BRANCH"
+		local b64
+		b64=$($CURL -s -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" "$api" 2>/dev/null \
+			| $BB sed -n 's/.*"content"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | $BB head -n 1)
+		if [ -n "$b64" ]; then
+			printf '%s' "$b64" | base64 -d > "$CACHE" 2>/dev/null
+		else
+			$CURL -sL -o "$CACHE" "$url" 2>/dev/null
+		fi
+	elif command -v curl >/dev/null 2>&1; then
 		curl -sL -o "$CACHE" "$url" 2>/dev/null
 	else
 		$BB wget -q -O "$CACHE" "$url" 2>/dev/null
@@ -201,7 +213,12 @@ publish() {
 
 	local n
 	n=$($BB wc -l < "$all" | $BB tr -d ' ')
-	[ "$n" -gt 0 ] || die "没有可发布的内容"
+	# 仓库里原本有内容、现在清空 → 也允许发布（用于清空清单）
+	if [ "$n" -eq 0 ]; then
+		local have=0
+		[ -s "$CACHE" ] && have=$($BB grep -c '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null)
+		[ "${have:-0}" -gt 0 ] || die "没有可发布的内容"
+	fi
 
 	# 生成 hosts 文本
 	local body="$WORK/body.txt" b64="$WORK/body.b64"
