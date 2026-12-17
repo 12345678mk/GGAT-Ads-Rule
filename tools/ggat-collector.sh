@@ -174,6 +174,101 @@ rm_domains() {
 	say "队列现有 $(( $($BB wc -l < "$PENDING" | $BB tr -d ' ') )) 条"
 }
 
+# ---------- 本地应用（写进模块规则） ----------
+
+# 把队列写进模块的本地源段 #源(local)，并热挂生效
+apply_local() {
+	need_root
+	local n
+	n=$($BB wc -l < "$PENDING" | $BB tr -d ' ')
+	[ "$n" -gt 0 ] || { say "队列是空的，没有可应用的规则"; return 1; }
+
+	. "$MODDIR/api/common.sh"
+	. "$MODDIR/api/store.sh"
+	. "$MODDIR/api/host.sh"
+	. "$MODDIR/api/sources.sh"
+
+	touch "$CUSTOM_PROP" 2>/dev/null
+	fix_glued_markers "$CUSTOM_PROP"
+	strip_section "$CUSTOM_PROP" "#源(local)" "#END-local"
+	{
+		printf '#源(local)\n'
+		$BB awk '{print "0.0.0.0 " $0}' "$PENDING"
+		printf '#END-local\n'
+	} >> "$CUSTOM_PROP"
+	rebuild_and_mount >/dev/null 2>&1
+	say "已把 $n 条写入模块规则段 #源(local)，并热挂生效"
+	return 0
+}
+
+# 清空本地源段
+clear_local() {
+	need_root
+	. "$MODDIR/api/common.sh"
+	. "$MODDIR/api/store.sh"
+	. "$MODDIR/api/host.sh"
+	. "$MODDIR/api/sources.sh"
+	strip_section "$CUSTOM_PROP" "#源(local)" "#END-local"
+	rebuild_and_mount >/dev/null 2>&1
+	say "已清空 #源(local) 段"
+}
+
+# 导出：本地缓存 + 队列 → hosts 文本
+export_hosts() {
+	need_root
+	local all="$WORK/export_all.txt"
+	: > "$all"
+	if [ -s "$CACHE" ]; then
+		$BB grep '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null | $BB awk '{print $2}' >> "$all"
+	fi
+	if [ -s "$PENDING" ]; then cat "$PENDING" >> "$all"; fi
+	if [ -s "$REMOVED" ]; then
+		$BB grep -vxF -f "$REMOVED" "$all" > "$all.tmp" 2>/dev/null
+		$BB mv -f "$all.tmp" "$all" 2>/dev/null
+	fi
+	$BB sort -u "$all" > "$all.tmp" 2>/dev/null && $BB mv -f "$all.tmp" "$all"
+	{
+		printf '!Title: GGAT Ads Rule (local export)\n'
+		printf '!Update time: %s\n' "$($BB date '+%Y-%m-%d %H:%M:%S')"
+		printf '!Total lines: %s\n' "$($BB wc -l < "$all" | $BB tr -d ' ')"
+		printf '\n'
+		$BB awk '{print "0.0.0.0 " $0}' "$all"
+	}
+}
+
+# ---------- 后台采集 ----------
+
+watch_bg() {
+	need_root
+	local secs="${1:-60}"
+	local pidf="$WORK/watch.pid"
+	if [ -f "$pidf" ]; then
+		local p
+		p=$($BB cat "$pidf" 2>/dev/null | $BB head -n 1 | $BB tr -d ' \r\n')
+		[ -n "$p" ] && kill -0 "$p" 2>/dev/null && { say "已有采集在跑 (pid $p)"; return 1; }
+	fi
+	: > "$WORK/watch.log"
+	# nohup + 脱离会话，避免调用方退出时把采集进程一起带走
+	nohup sh "$0" watch "$secs" > "$WORK/watch.log" 2>&1 &
+	_TPID=$!
+	printf '%s' "$_TPID" > "$pidf"
+	sleep 1
+	kill -0 "$_TPID" 2>/dev/null || { say "启动失败：$(head -n 3 "$WORK/watch.log" 2>/dev/null)"; return 1; }
+	say "后台采集已启动（${secs} 秒），日志：$WORK/watch.log"
+}
+
+watch_stop() {
+	local pidf="$WORK/watch.pid" p=""
+	[ -f "$pidf" ] && p=$($BB cat "$pidf" 2>/dev/null | $BB head -n 1 | $BB tr -d ' \r\n')
+	if [ -n "$p" ]; then
+		kill "$p" 2>/dev/null
+		sleep 1
+		kill -9 "$p" 2>/dev/null
+	fi
+	$BB rm -f "$pidf" 2>/dev/null
+	say "已停止采集"
+}
+
 # ---------- 仓库读写 ----------
 
 repo_file_url() { printf 'https://raw.githubusercontent.com/%s/%s/%s/%s' "$REPO_OWNER" "$REPO_NAME" "$REPO_BRANCH" "$REPO_PATH"; }
@@ -288,8 +383,10 @@ status() {
 }
 
 case "$1" in
-	watch)      watch_dns "${2:-60}" ;;
-	watch-app)  watch_dns "${3:-60}" ;;
+	watch)      watch_dns "${2:-60}" "${3:-}" ;;
+	watch-bg)   watch_bg "${2:-60}" ;;
+	stop)       watch_stop ;;
+	watch-app)  watch_dns "${3:-60}" "${4:-}" ;;
 	add)        shift; add_domains "$@" ;;
 	add-all)    add_all ;;
 	rm)         shift; rm_domains "$@" ;;
@@ -297,7 +394,10 @@ case "$1" in
 	list)       sync_repo >/dev/null 2>&1; $BB grep '^0\.0\.0\.0 ' "$CACHE" 2>/dev/null ;;
 	publish)    publish ;;
 	sync)       sync_repo ;;
+	apply)      apply_local ;;
+	clear)      clear_local ;;
+	export)     export_hosts ;;
 	status)     status ;;
-	*)          say "用法： watch | add | add-all | rm | pending | list | publish | sync | status" ;;
+	*)          say "用法： watch | watch-bg | stop | add | add-all | rm | pending | list | apply | clear | export | publish | sync | status" ;;
 esac
 exit 0
