@@ -7,7 +7,7 @@
 #   3) 直接把清单推送到你的 GitHub 仓库（GGAT-Ads-Rule），模块作为扩展源订阅它
 #
 # 用法：
-#   ggat-collector.sh watch [秒数]        抓 DNS 并列出候选（默认 60 秒）
+#   ggat-collector.sh watch [秒数] [主域]  抓 DNS 并列出候选（可选按主域过滤，如 taobao.com）
 #   ggat-collector.sh watch-app 包名 [秒]  只看该 App 相关域（用 iptables 统计辅助过滤）
 #   ggat-collector.sh list                 看仓库当前清单（本地缓存）
 #   ggat-collector.sh pending              看待发布队列
@@ -76,7 +76,7 @@ wl_domains() {
 
 watch_dns() {
 	need_root
-	local secs="${1:-60}"
+	local secs="${1:-60}" suffix="${2:-}"
 	local out="$WORK/candidates.txt"
 	: > "$CAPTURE"
 
@@ -91,34 +91,39 @@ watch_dns() {
 		timeout "$secs" logcat -d -s netd > "$CAPTURE" 2>/dev/null
 	fi
 
-	# 从抓包里提取域名
-	$BB awk '
-		{
-			line=$0
-			while (match(line, /[A-Za-z0-9_][A-Za-z0-9._-]*\.[A-Za-z][A-Za-z0-9-]*\.[A-Za-z]{2,}/)) {
-				d = substr(line, RSTART, RLENGTH)
-				line = substr(line, RSTART+RLENGTH)
-				gsub(/\.$/, "", d)
-				print tolower(d)
-			}
-		}
-	' "$CAPTURE" 2>/dev/null | $BB sort -u > "$WORK/seen.txt"
+	# 提取域名：切词 -> 去尾部标点 -> 正则校验 -> 排除反向解析
+	$BB tr ' \t()[]<>,"' '\n\n\n\n\n\n\n\n\n' < "$CAPTURE" 2>/dev/null \
+		| $BB sed 's/[?:.,;]*$//' \
+		| $BB grep -E '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$' \
+		| $BB tr 'A-Z' 'a-z' \
+		| $BB grep -v -E '\.(arpa|local|localdomain|onion)$' \
+		| $BB sort | $BB uniq -c | $BB awk '{c[$2]=$1} END{for(d in c) print c[d], d}' | $BB sort -rn > "$WORK/seen.txt"
 
 	local knownf="$WORK/known.txt" wlf="$WORK/wl.txt"
 	known_domains > "$knownf"
 	wl_domains > "$wlf"
 
-	# 候选 = 抓到过、但没被基础源拦、也不在白名单
-	$BB comm -23 "$WORK/seen.txt" "$knownf" 2>/dev/null | $BB comm -23 - "$wlf" 2>/dev/null > "$out"
+	# 候选 = 抓到过、但基础源未覆盖、也不在白名单；可选按主域后缀过滤
+	$BB awk '{print $2}' "$WORK/seen.txt" | $BB sort -u > "$WORK/seen_u.txt"
+	local pool="$WORK/seen_u.txt"
+	if [ -n "$suffix" ]; then
+		$BB grep -F "$suffix" "$WORK/seen_u.txt" > "$pool" 2>/dev/null || : > "$pool"
+		say "已按主域过滤：$suffix"
+	fi
+	$BB comm -23 "$pool" "$knownf" 2>/dev/null | $BB comm -23 - "$wlf" 2>/dev/null > "$out"
 
-	local n
-	n=$($BB wc -l < "$out" | $BB tr -d ' ')
+	# 带出现次数输出
+	$BB awk 'NR==FNR{c[$2]=$1; next} { if (c[$0]) print c[$0], $0 }' "$WORK/seen.txt" "$out" > "$WORK/cand_cnt.txt" 2>/dev/null
+
+	local seen_n cand_n
+	seen_n=$($BB wc -l < "$WORK/seen_u.txt" | $BB tr -d ' ')
+	cand_n=$($BB wc -l < "$out" | $BB tr -d ' ')
 	say ""
-	say "抓到域名 $(( $($BB wc -l < "$WORK/seen.txt" | $BB tr -d ' ') )) 个，其中基础源未覆盖的候选：$n 个"
+	say "抓到域名 $seen_n 个，其中基础源未覆盖的候选：$cand_n 个"
 	say "候选清单：$out"
 	say ""
-	say "---- 候选（最多显示 60 条）----"
-	head -n 60 "$out"
+	say "---- 候选（按出现次数，最多 60 条）----"
+	head -n 60 "$WORK/cand_cnt.txt"
 	say "----"
 	say "把要补充的域名加进队列： ggat-collector.sh add <域名>"
 	say "或直接全加：                 ggat-collector.sh add-all"
