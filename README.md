@@ -2,22 +2,39 @@
 
 GGAT 去广告模块的**个人广告补充清单**（hosts 格式）。
 
-## 现在的主路径：模块内置采集器（不依赖 GitHub）
+## 怎么用（推荐：独立脚本，不装进模块）
 
-面板新增「采集」页（浏览器打开 `http://127.0.0.1:8080/cgi-bin/app`）：
+脚本：`tools/ggat-collector.sh`（也可以直接下到手机 `/sdcard/Download/ggat-collector.sh`）
 
-1. **采集**：`tcpdump` 被动抓 53 端口 DNS → 自动排除「基础源已拦」和「白名单放行」→ 得到候选
-2. **挑选**：面板里勾选 → 加入队列
-3. **应用到模块**：写进模块规则段 `#源(local)` → 立刻热挂生效（无需重启）
-4. **导出 hosts**：一键复制
+```sh
+C=/sdcard/Download/ggat-collector.sh
 
-命令行等价物：`/data/adb/modules/GGAT_10007/tools/collector/ggat-collector.sh`
-（`watch` / `watch-bg` / `stop` / `add` / `add-all` / `rm` / `pending` / `apply` / `clear` / `export` / `list` / `publish` / `sync` / `status`）
+# 一键：抓 60 秒 DNS → 候选全部入队 → 自动上传到本仓库
+sh $C auto 60
 
-## 仓库的作用（可选）
+# 分步
+sh $C watch 60            # 抓取，看候选（.collector/candidates.txt）
+sh $C watch 60 taobao.com # 只看某主域
+sh $C add ad.example.com  # 手动加一条
+sh $C add-all             # 候选全加
+sh $C pending             # 看队列
+sh $C publish             # 上传（本仓库）
+sh $C sync                # 拉取仓库最新
+sh $C list                # 看仓库清单
+sh $C status              # 总览
+```
 
-本仓库是这个清单的**远端备份/订阅副本**，模块「源」页里已内置 `GGAT-Ads-Rule（我的订阅）`（默认关闭）。
-需要时用采集器 `publish` 推上去，或手动改这个文件。
+依赖：`root`、`tcpdump`、`curl`（Android 自带）。令牌放 `/data/adb/modules/GGAT_10007/.gh_token`（0600）或环境变量 `GH_TOKEN` 或 `~/.ggat_token`。
+
+## 采集原理
+
+`tcpdump -i any 'port 53'` 被动抓 DNS 查询（不改 DNS、不改网络配置）→ 提取域名 → 排除「模块已装规则里的」和「白名单放行的」→ 剩下的就是基础源没覆盖、但设备真的访问过的候选。
+
+## 这个仓库的用途
+
+- 作为**清单的远端备份**
+- 作为**订阅源**：模块「源」页里已内置 `GGAT-Ads-Rule（我的订阅）`（默认关闭）
+- 也可以被别的工具消费（AdAway / AdGuard Home / dnsmasq / Clash 等都能读 hosts 格式）
 
 订阅地址：
 
@@ -25,10 +42,6 @@ GGAT 去广告模块的**个人广告补充清单**（hosts 格式）。
 https://raw.githubusercontent.com/12345678mk/GGAT-Ads-Rule/main/Filters/GGAT-Ads-Rule-hosts.txt
 https://cdn.jsdelivr.net/gh/12345678mk/GGAT-Ads-Rule@main/Filters/GGAT-Ads-Rule-hosts.txt
 ```
-
-## 采集原理
-
-`tcpdump -i any 'port 53'` 被动抓包，不改 DNS、不改网络配置；提取域名 → 排除基础源已拦的 → 排除白名单放行的 → 剩下的就是「基础源没覆盖、但设备真的访问过」的候选。
 
 ## License
 
