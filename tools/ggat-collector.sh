@@ -1,5 +1,8 @@
 #!/system/bin/sh
-# GGAT 采集器 —— 广告域名补充工具
+# GGAT 采集器（独立脚本）—— 抓广告域名 → 自动上传到你的 GitHub 仓库
+#
+# 放在模块之外也能跑（默认 /sdcard/Download/ggat-collector.sh），只依赖 root + tcpdump + curl。
+# 模块只是它的一个「消费者」：可选地把抓到的域名直接写进模块规则段 #源(local)。
 #
 # 作用：
 #   1) 被动抓取设备上的 DNS 查询，找出「基础源没拦、但 App 真的访问过」的域名
@@ -7,6 +10,7 @@
 #   3) 直接把清单推送到你的 GitHub 仓库（GGAT-Ads-Rule），模块作为扩展源订阅它
 #
 # 用法：
+#   ggat-collector.sh auto [秒数]       一键：抓取 → 全量入队 → 上传 GitHub 仓库
 #   ggat-collector.sh watch [秒数] [主域]  抓 DNS 并列出候选（可选按主域过滤，如 taobao.com）
 #   ggat-collector.sh watch-app 包名 [秒]  只看该 App 相关域（用 iptables 统计辅助过滤）
 #   ggat-collector.sh list                 看仓库当前清单（本地缓存）
@@ -54,6 +58,7 @@ need_root() {
 gh_token() {
 	if [ -n "$GH_TOKEN" ]; then printf '%s' "$GH_TOKEN"; return; fi
 	if [ -f "$TOKEN_FILE" ]; then $BB cat "$TOKEN_FILE" 2>/dev/null | $BB tr -d ' \r\n'; return; fi
+	if [ -f "$HOME/.ggat_token" ]; then $BB cat "$HOME/.ggat_token" 2>/dev/null | $BB tr -d ' \r\n'; return; fi
 	printf ''
 }
 
@@ -382,7 +387,20 @@ status() {
 	say "token：$([ -n "$(gh_token)" ] && echo 已配置 || echo 未配置)"
 }
 
+auto_run() {
+	local secs="${1:-60}"
+	say "=== [1/3] 抓取 ${secs} 秒 ==="
+	watch_dns "$secs"
+	say ""
+	say "=== [2/3] 候选全部入队 ==="
+	add_all
+	say ""
+	say "=== [3/3] 上传到仓库 ==="
+	publish
+}
+
 case "$1" in
+	auto)       auto_run "${2:-60}" ;;
 	watch)      watch_dns "${2:-60}" "${3:-}" ;;
 	watch-bg)   watch_bg "${2:-60}" ;;
 	stop)       watch_stop ;;
@@ -398,6 +416,6 @@ case "$1" in
 	clear)      clear_local ;;
 	export)     export_hosts ;;
 	status)     status ;;
-	*)          say "用法： watch | watch-bg | stop | add | add-all | rm | pending | list | apply | clear | export | publish | sync | status" ;;
+	*)          say "用法： auto[秒] | watch[秒][主域] | watch-bg | stop | add | add-all | rm | pending | list | apply | clear | export | publish | sync | status" ;;
 esac
 exit 0
